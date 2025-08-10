@@ -619,3 +619,75 @@ async def test_upload_file_gcs_not_configured_fallback():
 
         # Verify cloud storage methods were NOT called
         mock_handler.store_file.assert_not_called()
+
+
+def test_multi_api_route(mocker: pytest_mock.MockFixture) -> None:
+    async def fake_get(url: str):
+        resp = Mock()
+        resp.url = url
+        resp.status_code = 200
+        resp.json.return_value = {"url": url}
+        return resp
+
+    async_client = AsyncMock()
+    async_client.get.side_effect = fake_get
+    async_client_cm = AsyncMock()
+    async_client_cm.__aenter__.return_value = async_client
+    mocker.patch("httpx.AsyncClient", return_value=async_client_cm)
+
+    response = client.post(
+        "/multi-api", json={"urls": ["https://a.example", "https://b.example"]}
+    )
+    assert response.status_code == 200
+    data = response.json()
+    assert len(data["results"]) == 2
+    assert data["results"][0]["data"] == {"url": "https://a.example"}
+
+
+def test_multi_api_logs_route(mocker: pytest_mock.MockFixture) -> None:
+    v1_routes.multi_api_logs.clear()
+
+    async def fake_get(url: str):
+        resp = Mock()
+        resp.url = url
+        resp.status_code = 200
+        resp.json.return_value = {"url": url}
+        return resp
+
+    async_client = AsyncMock()
+    async_client.get.side_effect = fake_get
+    async_client_cm = AsyncMock()
+    async_client_cm.__aenter__.return_value = async_client
+    mocker.patch("httpx.AsyncClient", return_value=async_client_cm)
+
+    client.post("/multi-api", json={"urls": ["https://a.example", "https://b.example"]})
+
+    resp = client.get("/multi-api/logs")
+    assert resp.status_code == 200
+    logs = resp.json()["logs"]
+    assert len(logs) == 2
+    assert "duration_ms" in logs[0]
+
+
+def test_multi_api_stats_route(mocker: pytest_mock.MockFixture) -> None:
+    v1_routes.multi_api_logs.clear()
+
+    async def fake_get(url: str):
+        resp = Mock()
+        resp.url = url
+        resp.status_code = 200
+        resp.json.return_value = {"url": url}
+        return resp
+
+    async_client = AsyncMock()
+    async_client.get.side_effect = fake_get
+    async_client_cm = AsyncMock()
+    async_client_cm.__aenter__.return_value = async_client
+    mocker.patch("httpx.AsyncClient", return_value=async_client_cm)
+
+    client.post("/multi-api", json={"urls": ["https://a.example", "https://b.example"]})
+
+    resp = client.get("/multi-api/stats")
+    assert resp.status_code == 200
+    stats = {s["url"]: s for s in resp.json()["stats"]}
+    assert stats["https://a.example"]["count"] == 1

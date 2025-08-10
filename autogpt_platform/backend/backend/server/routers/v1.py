@@ -1,10 +1,12 @@
 import asyncio
 import base64
 import logging
-from collections import defaultdict
+import time
+from collections import defaultdict, deque
 from datetime import datetime
 from typing import Annotated, Any, Sequence
 
+import httpx
 import pydantic
 import stripe
 from autogpt_libs.auth.middleware import auth_middleware
@@ -1138,3 +1140,113 @@ async def update_permissions(
             status_code=400,
             detail={"message": str(e), "hint": "Ensure permissions list is valid."},
         )
+
+
+########################################################
+##################### Multi-API ########################
+########################################################
+
+
+class MultiAPIRequest(pydantic.BaseModel):
+    """Request model for querying multiple APIs concurrently."""
+
+    urls: list[str]
+
+
+class MultiAPILogEntry(pydantic.BaseModel):
+    """Log entry capturing an individual API call for process mining."""
+
+    timestamp: datetime
+    url: str
+    status_code: int | None
+    duration_ms: float
+    error: str | None = None
+
+
+# In-memory log storage for recent multi-API calls
+multi_api_logs: deque[MultiAPILogEntry] = deque(maxlen=1000)
+
+
+@v1_router.post(
+    "/multi-api",
+    summary="Query multiple APIs concurrently",
+    tags=["multi"],
+    dependencies=[Depends(auth_middleware)],
+)
+async def multi_api_route(payload: MultiAPIRequest) -> dict[str, Any]:
+    """Fetch data from multiple APIs concurrently and return their responses."""
+
+    async def fetch(url: str, client: httpx.AsyncClient) -> dict[str, Any]:
+        start = time.perf_counter()
+        try:
+            resp = await client.get(url)
+            duration = (time.perf_counter() - start) * 1000
+
+            try:
+                data = resp.json()
+            except ValueError:
+                data = resp.text
+
+            entry = MultiAPILogEntry(
+                timestamp=datetime.utcnow(),
+                url=str(resp.url),
+                status_code=resp.status_code,
+                duration_ms=duration,
+            )
+            multi_api_logs.append(entry)
+            return {"url": str(resp.url), "status_code": resp.status_code, "data": data}
+        except Exception as e:  # noqa: BLE001
+            duration = (time.perf_counter() - start) * 1000
+            multi_api_logs.append(
+                MultiAPILogEntry(
+                    timestamp=datetime.utcnow(),
+                    url=url,
+                    status_code=None,
+                    duration_ms=duration,
+                    error=str(e),
+                )
+            )
+            return {"error": str(e), "url": url}
+
+    async with httpx.AsyncClient(timeout=10) as client:
+        calls = [fetch(url, client) for url in payload.urls]
+        results = await asyncio.gather(*calls)
+
+    return {"results": results}
+
+
+@v1_router.get(
+    "/multi-api/logs",
+    summary="Get recent multi-API call logs",
+    tags=["multi"],
+    dependencies=[Depends(auth_middleware)],
+)
+async def multi_api_logs_route(limit: int = 100) -> dict[str, Any]:
+    """Return recent multi-API call logs for basic process mining."""
+
+    entries = list(multi_api_logs)[-limit:]
+    return {"logs": [entry.model_dump() for entry in entries]}
+
+
+@v1_router.get(
+    "/multi-api/stats",
+    summary="Get aggregated multi-API call stats",
+    tags=["multi"],
+    dependencies=[Depends(auth_middleware)],
+)
+async def multi_api_stats_route() -> dict[str, Any]:
+    """Compute basic statistics from recent multi-API call logs."""
+
+    stats: dict[str, dict[str, float | int]] = defaultdict(
+        lambda: {"count": 0, "avg_duration_ms": 0.0, "error_count": 0}
+    )
+    for entry in multi_api_logs:
+        stat = stats[entry.url]
+        stat["count"] += 1
+        stat["avg_duration_ms"] += entry.duration_ms
+        if entry.status_code is None:
+            stat["error_count"] += 1
+    for stat in stats.values():
+        if stat["count"]:
+            stat["avg_duration_ms"] /= stat["count"]
+    return {"stats": [{"url": url, **data} for url, data in stats.items()]}
